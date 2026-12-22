@@ -30,14 +30,31 @@ extern void* memcpy(void*, const void*, size_t);
 extern void* memset(void*, int, size_t);
 extern void print(const char* s);
 
+/* linear framebuffer (GRUB gfxpayload) - used instead of VGA mode 13h when the
+ * kernel was handed a 32bpp framebuffer, e.g. when Doom is started from the
+ * nanox desktop.  Mode 13h cannot be programmed over a VBE framebuffer. */
+extern int gfx_available(void);
+extern uint32_t gfx_width(void);
+extern uint32_t gfx_height(void);
+extern uint32_t gfx_pitch(void);
+extern uint32_t gfx_bpp(void);
+extern void* gfx_framebuffer(void);
+extern uint32_t gfx_pixel(uint32_t rgb);
+extern void gfx_fill_rect(int x, int y, int w, int h, uint32_t rgb);
+extern int gfx_console_active(void);
+extern void gfx_console_enable(int on);
+
+static int fb_mode;             /* 1: draw to the linear framebuffer */
+static int fb_scale, fb_x0, fb_y0;
+static int fb_console_was_on;
+static uint32_t fb_pal[256];
+
 extern boolean palette_changed;
 extern byte *I_VideoBuffer;     /* i_video.c (CMAP256 build) */
 extern float mouse_acceleration;    /* i_video.c: 2.0, as in vanilla/Chocolate Doom */
 extern int   mouse_threshold;       /* i_video.c: 10 */
 
-/* ================================================================== */
-/* VGA register access                                                 */
-/* ================================================================== */
+/* VGA register access */
 #define VGA_MEM ((volatile uint8_t*)0xA0000)
 
 static void seq_w(int i, uint8_t v) { outb(0x3C4, (uint8_t)i); outb(0x3C5, v); }
@@ -147,10 +164,28 @@ static void dac_write_all(const uint8_t* in)
     for (i = 0; i < 768; i++) outb(0x3C9, in[i]);
 }
 
+static void fb_enter(void)
+{
+    int sx = (int)gfx_width() / 320, sy = (int)gfx_height() / 200;
+    fb_scale = sx < sy ? sx : sy;
+    if (fb_scale < 1) fb_scale = 1;
+    fb_x0 = ((int)gfx_width() - 320 * fb_scale) / 2;
+    fb_y0 = ((int)gfx_height() - 200 * fb_scale) / 2;
+    if (fb_x0 < 0) fb_x0 = 0;
+    if (fb_y0 < 0) fb_y0 = 0;
+    fb_console_was_on = gfx_console_active();
+    gfx_console_enable(0);
+    gfx_fill_rect(0, 0, (int)gfx_width(), (int)gfx_height(), 0);
+    fb_mode = 1;
+    gfx_on = 1;
+    palette_changed = true;
+}
+
 static void gfx_enter(void)
 {
     int i;
     if (gfx_on) return;
+    if (gfx_available() && gfx_bpp() == 32) { fb_enter(); return; }
 
     vga_read_regs(&saved_regs);
     dac_read_all(saved_dac);
@@ -172,6 +207,13 @@ void tanja_gfx_leave(void)
     if (!gfx_on) return;
     gfx_on = 0;
 
+    if (fb_mode) {
+        fb_mode = 0;
+        gfx_fill_rect(0, 0, (int)gfx_width(), (int)gfx_height(), 0);
+        gfx_console_enable(fb_console_was_on);
+        return;
+    }
+
     vga_write_regs(&saved_regs);
 
     font_access_begin();
@@ -186,14 +228,14 @@ void tanja_gfx_leave(void)
 
 int tanja_gfx_active(void) { return gfx_on; }
 
-/* ================================================================== */
-/* doomgeneric platform interface                                      */
-/* ================================================================== */
+/* doomgeneric platform interface */
 static void poll_ps2(void);
 
 pixel_t* tanja_get_screen_buffer(void) { return (pixel_t*)I_VideoBuffer; }
 
 extern int kb_raw_mode;
+extern void tanja_hotkey_feed(uint8_t sc);   /* Ctrl+Alt+F3: leaves Doom for the login, may not return */
+extern int tanja_atexit(void (*fn)(void));   /* kernel: runs fn however Doom ends (our libc's atexit is a stub) */
 
 void DG_Init(void)
 {
@@ -209,6 +251,29 @@ void DG_DrawFrame(void)
 {
     if (!gfx_on) return;
     poll_ps2();
+
+    if (fb_mode) {
+        const uint8_t* src = (const uint8_t*)DG_ScreenBuffer;
+        uint32_t pitch = gfx_pitch();
+        uint8_t* base = (uint8_t*)gfx_framebuffer() + (uint32_t)fb_y0 * pitch + (uint32_t)fb_x0 * 4;
+        int y, x, k;
+
+        if (palette_changed) {
+            for (x = 0; x < 256; x++)
+                fb_pal[x] = gfx_pixel(((uint32_t)colors[x].r << 16) | ((uint32_t)colors[x].g << 8) | colors[x].b);
+            palette_changed = false;
+        }
+        for (y = 0; y < 200; y++) {
+            uint32_t* row = (uint32_t*)(base + (uint32_t)(y * fb_scale) * pitch);
+            for (x = 0; x < 320; x++) {
+                uint32_t c = fb_pal[src[y * 320 + x]];
+                for (k = 0; k < fb_scale; k++) row[x * fb_scale + k] = c;
+            }
+            for (k = 1; k < fb_scale; k++)
+                memcpy((uint8_t*)row + (uint32_t)k * pitch, row, (uint32_t)(320 * fb_scale) * 4);
+        }
+        return;
+    }
 
     if (palette_changed) {
         int i;
@@ -246,7 +311,7 @@ void DG_SleepMs(uint32_t ms)
 uint32_t DG_GetTicksMs(void)       { return get_uptime_ms(); }
 void DG_SetWindowTitle(const char* t) { (void)t; }
 
-/* ---- keyboard: PS/2 set-1 scancodes -> Doom key codes --------------- */
+/* keyboard: PS/2 set-1 scancodes -> Doom key codes */
 static const uint8_t sc_to_doom[0x59] = {
     /* 00 */ 0, KEY_ESCAPE, '1', '2', '3', '4', '5', '6',
     /* 08 */ '7', '8', '9', '0', KEY_MINUS, KEY_EQUALS, KEY_BACKSPACE, KEY_TAB,
@@ -287,7 +352,7 @@ static int ext_to_doom(uint8_t sc)
 static int kb_ext;      /* saw an 0xE0 prefix */
 static int kb_skip;     /* bytes of the Pause sequence still to swallow */
 
-/* ---- PS/2 controller: keyboard + mouse share ports 0x60/0x64 --------- */
+/* PS/2 controller: keyboard + mouse share ports 0x60/0x64 */
 static int kbc_wait_write(void)
 {
     int i;
@@ -409,6 +474,7 @@ static void poll_ps2(void)
             continue;
         }
 
+        tanja_hotkey_feed(sc);
         if (kb_skip) { kb_skip--; continue; }
         if (sc == 0xE1) {                       /* Pause/Break: E1 1D 45 E1 9D C5 */
             kb_skip = 5;
@@ -473,9 +539,7 @@ int DG_GetKey(int* pressed, unsigned char* key)
     return 0;
 }
 
-/* ================================================================== */
-/* entry point / exit                                                  */
-/* ================================================================== */
+/* entry point / exit */
 #ifndef TANJA_IWAD_NAME
 #define TANJA_IWAD_NAME "freedoom1.wad"
 #endif
@@ -488,6 +552,8 @@ extern const uint8_t _binary_doom_wad_end[];
 uint8_t* tanja_wad_base;
 uint32_t tanja_wad_size;
 
+extern void* tanja_zone_mem;
+extern void free(void*);
 static void* exit_jb[5];
 static char* g_args;
 static int   g_exit_code;
@@ -501,6 +567,19 @@ void tanja_exit(int code)
 }
 
 /* runs on doom_stack */
+static int doom_cleaned;
+
+/* give the screen, mouse and memory back; safe to call twice */
+static void doom_cleanup(void)
+{
+    if (doom_cleaned) return;
+    doom_cleaned = 1;
+    mouse_shutdown();
+    tanja_gfx_leave();
+    if (tanja_zone_mem) { free(tanja_zone_mem); tanja_zone_mem = 0; }
+    while (inb(0x64) & 1) (void)inb(0x60);      /* swallow stray key-ups */
+}
+
 void tanja_doom_run(void)
 {
     int argc = 0, i = 0;
@@ -534,6 +613,7 @@ void tanja_doom_run(void)
     argv_store[argc] = 0;
 
     mouse_init();
+    tanja_atexit(doom_cleanup);                 /* also runs if the kernel unwinds Doom (Ctrl+Alt+F3) */
 
     if (__builtin_setjmp(exit_jb) == 0) {
         doomgeneric_Create(argc, argv_store);
@@ -542,9 +622,7 @@ void tanja_doom_run(void)
     }
 
     /* reached through exit() */
-    mouse_shutdown();
-    tanja_gfx_leave();
-    while (inb(0x64) & 1) (void)inb(0x60);      /* swallow stray key-ups */
+    doom_cleanup();
     if (g_exit_code)
         print("doom: exited with an error\n");
 }

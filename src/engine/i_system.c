@@ -130,6 +130,11 @@ static byte *AutoAllocMemory(int *size, int default_ram, int min_ram)
     return zonemem;
 }
 
+/* the zone is the one big allocation; the TanjaOS port frees it on exit
+ * (Doom leaves through longjmp, and the kernel heap is not reclaimed per
+ * program, so a second launch would otherwise run out of memory) */
+void *tanja_zone_mem;
+
 byte *I_ZoneBase (int *size)
 {
     byte *zonemem;
@@ -156,6 +161,7 @@ byte *I_ZoneBase (int *size)
     }
 
     zonemem = AutoAllocMemory(size, default_ram, min_ram);
+    tanja_zone_mem = zonemem;
 
     printf("zone memory: %p, %x allocated for zone\n", 
            zonemem, *size);

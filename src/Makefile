@@ -55,6 +55,11 @@ build/doom_elf.o: build/doom.elf
 
 build/doom_wad.o: build/doom.wad
 	cd build && $(LD) -r -b binary -m elf_i386 -o doom_wad.o doom.wad
+	# Keep the IWAD out of .data.  The loader uses a section of 256 KiB or more in
+	# place instead of copying it, so a WAD merged into .data dragged all of Doom's
+	# initialised globals along with it: they kept their end-of-run values and a
+	# second launch in the same boot exited with an error.
+	objcopy --rename-section .data=.rodata.wad,alloc,load,readonly,data,contents build/doom_wad.o
 
 # Combine the real relocatable program sections and IWAD into one ET_REL
 # applet. Do not wrap the engine object in a binary blob: elf_run needs main.
